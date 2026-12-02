@@ -8,6 +8,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.BDDMockito.given;
+import static org.mockito.BDDMockito.willAnswer;
 import static org.mockito.BDDMockito.willReturn;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -22,6 +23,7 @@ import com.runtrip.global.ai.AiClient.Candidate;
 import com.runtrip.global.ai.AiClient.OptimizeResult;
 import com.runtrip.global.ai.AiClient.Safety;
 import com.runtrip.global.ai.AiClient.SafetySegment;
+import com.runtrip.global.ai.AiClient.Stop;
 import com.runtrip.global.osrm.OsrmClient;
 import com.runtrip.global.osrm.OsrmClient.LatLng;
 import com.runtrip.global.osrm.OsrmClient.Route;
@@ -178,8 +180,8 @@ class CourseApiTests {
 	@Test
 	void 조합을_못_찾으면_NO_PLACES() throws Exception {
 		stubAiAndOsrm(5000);
-		willReturn(new OptimizeResult(false, List.of(), null))
-				.given(aiClient).optimize(anyDouble(), anyInt(), anyList(), anyList(), any(), anyList());
+		willReturn(new OptimizeResult(false, List.of(), null, List.of()))
+				.given(aiClient).optimize(anyDouble(), anyInt(), anyList(), anyList(), any(), anyList(), anyList());
 
 		mockMvc.perform(createCourse(LOOP_5KM))
 				.andExpect(status().isUnprocessableContent())
@@ -317,7 +319,7 @@ class CourseApiTests {
 				.andExpect(status().isCreated());
 
 		verify(aiClient).optimize(anyDouble(), anyInt(), anyList(), anyList(), any(),
-				eq(List.of(List.of("T1", "T2"), List.of("T3"))));
+				eq(List.of(List.of("T1", "T2"), List.of("T3"))), anyList());
 	}
 
 	@Test
@@ -327,14 +329,47 @@ class CourseApiTests {
 		mockMvc.perform(createCourse(LOOP_5KM.replace(",\"excludedCombos\":[]", "")))
 				.andExpect(status().isCreated());
 
-		verify(aiClient).optimize(anyDouble(), anyInt(), anyList(), anyList(), any(), eq(List.of()));
+		verify(aiClient).optimize(anyDouble(), anyInt(), anyList(), anyList(), any(), eq(List.of()), anyList());
+	}
+
+	@Test
+	void stops의_우회_경유지는_경로에만_넣고_장소_마커는_장소_좌표() throws Exception {
+		stubAiAndOsrm(5000);
+		LatLng waypoint = new LatLng(37.5712, 126.9801);
+		willAnswer(invocation -> {
+			List<String> ids = invocation.<List<String>>getArgument(2).subList(0, 3);
+			return new OptimizeResult(true, ids, 5.0, List.of(place(ids.get(0)),
+					new Stop("WAYPOINT", null, waypoint.lat(), waypoint.lng()), place(ids.get(1)), place(ids.get(2))));
+		}).given(aiClient).optimize(anyDouble(), anyInt(), anyList(), anyList(), any(), anyList(), anyList());
+
+		mockMvc.perform(createCourse(LOOP_5KM))
+				.andExpect(status().isCreated())
+				.andExpect(jsonPath("$.data.places.length()").value(3));
+
+		// nodeCoords는 거리표 좌표를 같은 순서로 보낸다
+		ArgumentCaptor<List<LatLng>> table = ArgumentCaptor.captor();
+		verify(osrmClient).table(table.capture());
+		ArgumentCaptor<List<double[]>> nodeCoords = ArgumentCaptor.captor();
+		verify(aiClient).optimize(anyDouble(), anyInt(), anyList(), anyList(), any(), anyList(), nodeCoords.capture());
+		assertThat(nodeCoords.getValue().stream().map(c -> new LatLng(c[0], c[1])).toList()).isEqualTo(table.getValue());
+
+		// 경로는 출발지 + stops 4개 + 도착지
+		ArgumentCaptor<List<LatLng>> route = ArgumentCaptor.captor();
+		verify(osrmClient).route(route.capture());
+		assertThat(route.getValue()).hasSize(6);
+		assertThat(route.getValue().get(2)).isEqualTo(waypoint);
+
+		assertThat(jdbcTemplate.queryForObject("""
+				select count(*) from course_places cp join places p on p.place_id = cp.place_id
+				join courses c on c.course_id = cp.course_id
+				where c.user_id = ? and ST_Equals(cp.route_point, p.location)""", Integer.class, userId)).isEqualTo(3);
 	}
 
 	@Test
 	void 다시_만들기에서_조합이_더_없으면_NO_MORE_COURSES() throws Exception {
 		stubAiAndOsrm(5000);
-		willReturn(new OptimizeResult(false, List.of(), null))
-				.given(aiClient).optimize(anyDouble(), anyInt(), anyList(), anyList(), any(), anyList());
+		willReturn(new OptimizeResult(false, List.of(), null, List.of()))
+				.given(aiClient).optimize(anyDouble(), anyInt(), anyList(), anyList(), any(), anyList(), anyList());
 
 		mockMvc.perform(createCourse(LOOP_5KM.replace("\"excludedCombos\":[]", "\"excludedCombos\":[[\"T1\"]]")))
 				.andExpect(status().isUnprocessableContent())
@@ -475,6 +510,10 @@ class CourseApiTests {
 				.content(body);
 	}
 
+	static Stop place(String placeId) {
+		return new Stop("PLACE", placeId, null, null);
+	}
+
 	// 점수는 후보 순서대로 내려가고, 솔버는 상위 3곳을 고르고, 경로는 지점을 그대로 잇는다고 둔다
 	private void stubAiAndOsrm(double routeDistanceM) {
 		given(aiClient.recommend(anyList(), anyBoolean(), anyList())).willAnswer(invocation -> {
@@ -485,9 +524,10 @@ class CourseApiTests {
 			int size = invocation.<List<LatLng>>getArgument(0).size();
 			return new int[size][size];
 		});
-		given(aiClient.optimize(anyDouble(), anyInt(), anyList(), anyList(), any(), anyList())).willAnswer(invocation -> {
+		given(aiClient.optimize(anyDouble(), anyInt(), anyList(), anyList(), any(), anyList(), anyList())).willAnswer(invocation -> {
 			List<String> placeIds = invocation.getArgument(2);
-			return new OptimizeResult(true, placeIds.subList(0, 3), routeDistanceM / 1000);
+			return new OptimizeResult(true, placeIds.subList(0, 3), routeDistanceM / 1000,
+					placeIds.subList(0, 3).stream().map(CourseApiTests::place).toList());
 		});
 		// 지점 2개는 편도의 출발지→도착지 최단 거리 확인
 		given(osrmClient.route(anyList())).willAnswer(invocation -> {

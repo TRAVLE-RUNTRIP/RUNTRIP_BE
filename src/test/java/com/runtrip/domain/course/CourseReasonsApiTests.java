@@ -241,10 +241,12 @@ class CourseReasonsApiTests {
 			int size = invocation.<List<LatLng>>getArgument(0).size();
 			return new int[size][size];
 		});
-		given(aiClient.optimize(anyDouble(), anyInt(), anyList(), anyList(), any(), anyList())).willAnswer(invocation -> {
-			List<String> placeIds = invocation.getArgument(2);
-			return new OptimizeResult(true, placeIds.subList(0, 3), 5.0);
-		});
+		given(aiClient.optimize(anyDouble(), anyInt(), anyList(), anyList(), any(), anyList(), anyList()))
+				.willAnswer(invocation -> {
+					List<String> placeIds = invocation.getArgument(2);
+					return new OptimizeResult(true, placeIds.subList(0, 3), 5.0,
+							placeIds.subList(0, 3).stream().map(CourseApiTests::place).toList());
+				});
 		given(osrmClient.route(anyList())).willAnswer(invocation -> {
 			List<LatLng> points = invocation.getArgument(0);
 			return new Route(5000, points, points);
