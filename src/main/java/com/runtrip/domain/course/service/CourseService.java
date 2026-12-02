@@ -23,6 +23,7 @@ import com.runtrip.domain.user.repository.UserRepository;
 import com.runtrip.global.ai.AiClient;
 import com.runtrip.global.ai.AiClient.OptimizeResult;
 import com.runtrip.global.ai.AiClient.Safety;
+import com.runtrip.global.ai.AiClient.Stop;
 import com.runtrip.global.error.ApiException;
 import com.runtrip.global.error.ErrorCode;
 import com.runtrip.global.osrm.OsrmClient;
@@ -134,21 +135,34 @@ public class CourseService {
 		List<Double> topScores = top.stream().map(scores::get).toList();
 		Map<String, Place> places = placeRepository.findAllById(topIds).stream()
 				.collect(Collectors.toMap(Place::getId, Function.identity()));
-		int[][] matrix = osrmClient.table(withEnds(start, end, topIds.stream().map(places::get).toList()));
+		List<LatLng> nodes = withEnds(start, end, topIds.stream().map(places::get).toList());
+		int[][] matrix = osrmClient.table(nodes);
 		long tableAt = System.currentTimeMillis();
 
 		// 5. 목표 거리 ±10% 안에서 점수 합이 최대인 조합과 순서. 다시 만들기에서 더 없으면 NO_MORE_COURSES
+		// 거리표 좌표를 nodeCoords로 같이 보내면 같은 길 왕복이 적은 순서와 우회 경유지가 stops로 온다
+		List<double[]> nodeCoords = nodes.stream().map(p -> new double[] {p.lat(), p.lng()}).toList();
 		OptimizeResult optimized = aiClient.optimize(targetKm, maxPlaces(targetKm), topIds, topScores, matrix,
-				request.excludedCombos());
+				request.excludedCombos(), nodeCoords);
 		if (!optimized.found() || optimized.orderedPlaceIds().isEmpty()) {
 			throw new ApiException(request.excludedCombos().isEmpty() ? ErrorCode.NO_PLACES : ErrorCode.NO_MORE_COURSES);
 		}
 		List<Place> ordered = optimized.orderedPlaceIds().stream().map(places::get).toList();
 		long optimizeAt = System.currentTimeMillis();
 
-		// 6. 실제 경로선. waypoints의 가운데가 장소별 스냅 좌표
-		Route route = osrmClient.route(withEnds(start, end, ordered));
-		List<LatLng> routePoints = route.waypoints().subList(1, route.waypoints().size() - 1);
+		// 6. 실제 경로선은 stops 순서 (장소 + 우회 경유지). waypoints의 가운데 중 장소 자리가 장소별 스냅 좌표
+		List<Stop> stops = optimized.stops();
+		List<LatLng> stopPoints = new ArrayList<>();
+		stopPoints.add(start);
+		stops.forEach(stop -> stopPoints.add(stop.isPlace()
+				? latLng(places.get(stop.placeId()).getLocation())
+				: new LatLng(stop.lat(), stop.lng())));
+		stopPoints.add(end);
+		Route route = osrmClient.route(stopPoints);
+		List<LatLng> routePoints = IntStream.range(0, stops.size())
+				.filter(i -> stops.get(i).isPlace())
+				.mapToObj(i -> route.waypoints().get(i + 1))
+				.toList();
 		long routeAt = System.currentTimeMillis();
 
 		// 7. 안전 점수 (실패하면 null, 코스 응답은 그대로)

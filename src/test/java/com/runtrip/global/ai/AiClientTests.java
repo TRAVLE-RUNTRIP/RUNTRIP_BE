@@ -14,6 +14,7 @@ import com.runtrip.global.ai.AiClient.Reason;
 import com.runtrip.global.ai.AiClient.ReasonPlace;
 import com.runtrip.global.ai.AiClient.Safety;
 import com.runtrip.global.ai.AiClient.SafetySegment;
+import com.runtrip.global.ai.AiClient.Stop;
 import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -53,20 +54,26 @@ class AiClientTests {
 	}
 
 	@Test
-	void optimize_요청과_결과_excludedCombos_전달() {
+	void optimize_요청과_결과_excludedCombos_nodeCoords_stops() {
 		server.expect(requestTo("http://ai/optimize"))
 				.andExpect(content().json("""
-						{"targetKm":5.0,"maxPlaces":3,"timeLimitMs":500,"placeIds":["T1","T2"],"scores":[0.92,0.88],
+						{"targetKm":5.0,"maxPlaces":3,"timeLimitMs":300,"placeIds":["T1","T2"],"scores":[0.92,0.88],
 						"distanceMatrixM":[[0,320,410,0],[320,0,150,320],[410,150,0,410],[0,320,410,0]],
-						"excludedCombos":[["T1","T3"]]}""", true))
+						"excludedCombos":[["T1","T3"]],
+						"nodeCoords":[[37.5665,126.978],[37.5796,126.977],[37.5658,126.9751],[37.5665,126.978]]}""", true))
 				.andRespond(withSuccess("""
-						{"found":true,"orderedPlaceIds":["T2","T1"],"totalKm":5.1}""", MediaType.APPLICATION_JSON));
+						{"found":true,"orderedPlaceIds":["T2","T1"],"totalKm":5.1,"overlapRatio":0.08,
+						"stops":[{"type":"PLACE","placeId":"T2"},{"type":"WAYPOINT","lat":37.5712,"lng":126.9801},
+						         {"type":"PLACE","placeId":"T1"}]}""", MediaType.APPLICATION_JSON));
 
 		OptimizeResult result = client.optimize(5, 3, List.of("T1", "T2"), List.of(0.92, 0.88),
 				new int[][] {{0, 320, 410, 0}, {320, 0, 150, 320}, {410, 150, 0, 410}, {0, 320, 410, 0}},
-				List.of(List.of("T1", "T3")));
+				List.of(List.of("T1", "T3")), List.of(new double[] {37.5665, 126.978}, new double[] {37.5796, 126.977},
+						new double[] {37.5658, 126.9751}, new double[] {37.5665, 126.978}));
 
-		assertThat(result).isEqualTo(new OptimizeResult(true, List.of("T2", "T1"), 5.1));
+		assertThat(result).isEqualTo(new OptimizeResult(true, List.of("T2", "T1"), 5.1, List.of(
+				new Stop("PLACE", "T2", null, null), new Stop("WAYPOINT", null, 37.5712, 126.9801),
+				new Stop("PLACE", "T1", null, null))));
 		server.verify();
 	}
 
@@ -127,11 +134,12 @@ class AiClientTests {
 	void optimize_해가_없으면_found_false() {
 		server.expect(requestTo("http://ai/optimize"))
 				.andRespond(withSuccess("""
-						{"found":false,"orderedPlaceIds":[],"totalKm":null}""", MediaType.APPLICATION_JSON));
+						{"found":false,"orderedPlaceIds":[],"totalKm":null,"overlapRatio":null,"stops":[]}""",
+						MediaType.APPLICATION_JSON));
 
 		OptimizeResult result = client.optimize(5, 3, List.of("T1"), List.of(0.5), new int[][] {{0, 1, 0}, {1, 0, 1}, {0, 1, 0}},
-				List.of());
+				List.of(), List.of());
 
-		assertThat(result).isEqualTo(new OptimizeResult(false, List.of(), null));
+		assertThat(result).isEqualTo(new OptimizeResult(false, List.of(), null, List.of()));
 	}
 }
